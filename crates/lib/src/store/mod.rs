@@ -565,21 +565,14 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
 
     tracing::debug!("Found {device_uuid} in {LOADER_DEVICE_PART_UUID}");
 
-    for root in all_roots {
-        let Some(children) = root.children else {
-            continue;
-        };
-
-        for child in children {
-            if child.partuuid.as_ref().is_some_and(|partuuid| {
-                *partuuid.to_ascii_lowercase() == device_uuid.to_ascii_lowercase()
-            }) {
-                return Ok(child.path());
-            }
-        }
-    }
-
-    anyhow::bail!("ESP with uuid {device_uuid} not found")
+    // The booted ESP is not necessarily a partition of the disk holding
+    // the root filesystem; see find_booted_esp_by_partuuid.
+    bootc_blockdev::find_booted_esp_by_partuuid(
+        &all_roots,
+        &device_uuid,
+        bootc_blockdev::list_all_devices,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("ESP with uuid {device_uuid} not found"))
 }
 
 impl BootedStorage {
