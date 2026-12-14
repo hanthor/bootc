@@ -79,6 +79,19 @@ fn blkid_probe(dev: &str) -> Result<HashMap<String, String>> {
 /// Refer to <https://en.wikipedia.org/wiki/Partition_type>
 pub const ESP_ID_MBR: &[u8] = &[0x06, 0xEF];
 
+/// Deserialize a JSON `null` (or absent field, with `#[serde(default)]`) as `T::default()`.
+///
+/// Bare `lsblk -J -b -O` enumerates every block device on the system, including
+/// empty removable media (such as an empty `sr0` optical drive) where `lsblk`
+/// can emit `"size": null`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct DevicesOutput {
     blockdevices: Vec<Device>,
@@ -96,6 +109,7 @@ pub struct Device {
     /// Partition number (1-indexed). None for whole disk devices.
     pub partn: Option<u32>,
     pub children: Option<Vec<Device>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size: u64,
     #[serde(rename = "maj:min")]
     pub maj_min: Option<String>,
@@ -319,6 +333,33 @@ impl Device {
             .ok_or_else(|| anyhow!("Missing partition for index {partno}"))
     }
 
+    /// Find this device or a descendant partition by its PARTUUID (case-insensitive).
+    ///
+    /// Walks the device tree depth-first: `self` is checked first, then each
+    /// child and its descendants before moving to the next sibling. Unlike
+    /// [`Self::find_partition_of_esp_optional`], recursion is not gated on the
+    /// child carrying its own partition table — a PARTUUID is unique, so any
+    /// intermediate device (LVM, dm, md) may sit between the disk and the
+    /// partition.
+    ///
+    /// Returns `None` when neither `self` nor any descendant carries the given
+    /// PARTUUID.
+    pub fn find_partuuid(&self, partuuid: &str) -> Option<&Device> {
+        if self
+            .partuuid
+            .as_ref()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(partuuid))
+        {
+            return Some(self);
+        }
+        for child in self.children.iter().flatten() {
+            if let Some(found) = child.find_partuuid(partuuid) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Re-query this device's information from lsblk, updating all fields.
     /// This is useful after partitioning when the device's children have changed.
     pub fn refresh(&mut self) -> Result<()> {
@@ -497,6 +538,62 @@ pub fn list_dev(dev: &Utf8Path) -> Result<Device> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("no device output from lsblk for {dev}"))
+}
+
+/// Find the partition carrying `partuuid`, searching the root disks first
+/// and falling back to enumerating all block devices.
+///
+/// The booted ESP is not necessarily a partition of the disk holding the
+/// root filesystem: e.g. when the root lives in a loopback image file on
+/// another disk, or in a dual-boot layout with root and ESP on different
+/// disks, the ESP identified by LoaderDevicePartUUID is a partition of a
+/// different disk. Searching the root disks first preserves the existing
+/// behavior for all current layouts; the all-devices enumeration only
+/// runs (via `enumerate_all`) when the root search misses.
+/// See <https://github.com/bootc-dev/bootc/issues/2761>
+///
+/// Returns `Ok(None)` when no device carries the PARTUUID; the caller
+/// turns that into an error.
+pub fn find_booted_esp_by_partuuid(
+    roots: &[Device],
+    partuuid: &str,
+    enumerate_all: impl FnOnce() -> Result<Vec<Device>>,
+) -> Result<Option<String>> {
+    for root in roots {
+        if let Some(dev) = root.find_partuuid(partuuid) {
+            return Ok(Some(dev.path()));
+        }
+    }
+    tracing::debug!("ESP {partuuid} not found on root disk(s), searching all block devices...");
+    for dev in enumerate_all()? {
+        if let Some(part) = dev.find_partuuid(partuuid) {
+            return Ok(Some(part.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// List all block devices in the system.
+///
+/// Runs a bare `lsblk -J -b -O` (no device argument) and parses the
+/// result into [`Device`]s, applying the same backfill as [`list_dev`].
+/// This is the fallback enumeration for lookups that cannot assume the
+/// device of interest is related to the root filesystem, e.g. finding
+/// the booted ESP when it lives on a different disk than the root.
+#[context("Listing all block devices")]
+pub fn list_all_devices() -> Result<Vec<Device>> {
+    let mut devs: DevicesOutput = Command::new("lsblk")
+        .args(["-J", "-b", "-O"])
+        .log_debug()
+        .run_and_parse_json()?;
+    for dev in devs.blockdevices.iter_mut() {
+        // Best effort: one unreadable device must not fail the whole
+        // enumeration and mask a match on another disk.
+        if let Err(e) = dev.backfill_missing() {
+            tracing::debug!("Failed to backfill device {}: {e:#}", dev.name);
+        }
+    }
+    Ok(devs.blockdevices)
 }
 
 #[context("Finding block device for ZFS dataset {dataset}")]
@@ -999,6 +1096,107 @@ mod test {
                     .collect(),
             ),
         }
+    }
+
+    #[test]
+    fn test_find_partuuid() {
+        let fixture = include_str!("../tests/fixtures/lsblk-loop-root.json");
+        let devs: DevicesOutput = serde_json::from_str(fixture).unwrap();
+        assert_eq!(devs.blockdevices.len(), 4);
+        let (loop0, sda, nvme, sr0) = (
+            &devs.blockdevices[0],
+            &devs.blockdevices[1],
+            &devs.blockdevices[2],
+            &devs.blockdevices[3],
+        );
+        // Empty removable media emits `"size": null` in bare lsblk output.
+        assert_eq!(sr0.size, 0);
+
+        const BOOTED_ESP: &str = "646b5a27-5cf0-49d8-94d1-e594db642a72";
+        let upper_booted_esp = BOOTED_ESP.to_ascii_uppercase();
+        let sda1 = &sda.children.as_ref().unwrap()[0];
+
+        let cases = [
+            // Not a partition of the root disk
+            (loop0, BOOTED_ESP, None),
+            // Present on another disk, matched case-insensitively
+            (sda, upper_booted_esp.as_str(), Some("sda1")),
+            // Direct match when called on the partition itself
+            (sda1, BOOTED_ESP, Some("sda1")),
+            // Loop image's own ESP on the root disk
+            (
+                loop0,
+                "11111111-2222-3333-4444-555555555555",
+                Some("loop0p1"),
+            ),
+            // Nested inside a firmware RAID array
+            (
+                nvme,
+                "55555555-6666-7777-8888-999999999999",
+                Some("md126p1"),
+            ),
+            // Bare device with no children
+            (sr0, BOOTED_ESP, None),
+            // Absent everywhere
+            (sda, "00000000-0000-0000-0000-000000000000", None),
+        ];
+        for (dev, query, expected) in cases {
+            assert_eq!(
+                dev.find_partuuid(query).map(|d| d.name.as_str()),
+                expected,
+                "dev={} query={query}",
+                dev.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_booted_esp_by_partuuid() {
+        // Regression test for https://github.com/bootc-dev/bootc/issues/2761,
+        // covering the selection path: root-disk miss followed by all-device
+        // enumeration must return the off-root ESP.
+        let fixture = include_str!("../tests/fixtures/lsblk-loop-root.json");
+        let devs: DevicesOutput = serde_json::from_str(fixture).unwrap();
+        let roots = &devs.blockdevices[0..1];
+        assert_eq!(roots[0].name, "loop0");
+
+        const BOOTED_ESP: &str = "646b5a27-5cf0-49d8-94d1-e594db642a72";
+        let upper_booted_esp = BOOTED_ESP.to_ascii_uppercase();
+
+        let cases = [
+            (roots, BOOTED_ESP, true, Some("/dev/sda1")),
+            (roots, upper_booted_esp.as_str(), true, Some("/dev/sda1")),
+            (
+                roots,
+                "55555555-6666-7777-8888-999999999999",
+                true,
+                Some("/dev/md126p1"),
+            ),
+            (roots, "00000000-0000-0000-0000-000000000000", true, None),
+            // Root-disk ESP wins without invoking the fallback enumeration.
+            (
+                roots,
+                "11111111-2222-3333-4444-555555555555",
+                false,
+                Some("/dev/loop0p1"),
+            ),
+            (&[][..], BOOTED_ESP, true, Some("/dev/sda1")),
+        ];
+        for (roots_slice, query, expect_fallback, expected) in cases {
+            let mut enumerated = false;
+            let found = find_booted_esp_by_partuuid(roots_slice, query, || {
+                enumerated = true;
+                Ok(devs.blockdevices.clone())
+            })
+            .unwrap();
+            assert_eq!(found.as_deref(), expected, "query={query}");
+            assert_eq!(enumerated, expect_fallback, "query={query}");
+        }
+
+        // Enumeration errors must propagate when the root search misses.
+        let err = find_booted_esp_by_partuuid(roots, BOOTED_ESP, || Err(anyhow!("lsblk failed")))
+            .unwrap_err();
+        assert!(err.to_string().contains("lsblk failed"), "{err:#}");
     }
 
     #[test]
